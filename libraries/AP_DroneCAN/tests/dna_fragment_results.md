@@ -33,6 +33,57 @@ Run: `./waf --targets tests/test_dna_fragments && DNA_RESULT_FILE=out.md ./build
 - Impact: the fake UID never matches a real node, so no node gets a wrong ID.
   It wastes a persistent database slot. Repeated races could fill the database.
 
+## Real world analysis
+
+PR 35582 is merged in upstream master (commits 917c846984, 4d30357550).
+The merged server code is the same code tested here.
+
+### Spec rules (DSDL uavcan.protocol.dynamic_node_id.Allocation)
+
+| Rule | Meaning |
+|---|---|
+| Rule B | First-stage request carries the first 6 bytes of the UID |
+| Rule D | Follow-up carries at most 6 bytes, from the offset echoed by the server |
+| Rule D | Before a follow-up the node waits 0-400 ms. Any Allocation message seen in that time cancels the follow-up |
+
+- 4-6-6, 4-4-4-4 and 5-5-6 break Rule B (first part is not 6 bytes).
+- 6-4-6 is legal, but only if a client chooses to send fewer than 6 bytes when 6 are available.
+
+### Fragment sizes in real implementations
+
+| Implementation | Code | Sizes |
+|---|---|---|
+| ArduPilot AP_Periph | `Tools/AP_Periph/can.cpp`, `MaxLenOfUniqueIDInRequest = 6`, `min(6, 16 - offset)` | 6-6-4 |
+| libcanard examples | `examples/BatteryNode`, `examples/ServoNode` | 6-6-4 |
+| libuavcan (used by PX4 uavcannode) | `uc_dynamic_node_id_client.cpp`, `min(MAX_LENGTH_OF_UNIQUE_ID_IN_REQUEST, capacity - offset)` | 6-6-4 |
+| PX4 CAN bootloader | `canbootloader/protocol/uavcan.c`, `max_copy = MAX_LENGTH_OF_UNIQUE_ID_IN_REQUEST` (6), capped by remaining | 6-6-4 |
+
+All clients above also cancel a pending follow-up when they see another Allocation message (Rule D).
+Closed source vendor firmware was not checked.
+
+### Spec-legal cases from the matrix
+
+| A | B | Result |
+|---|---|---|
+| 6-6-4 | 6-6-4 | OK (fixed by PR 35582) |
+| 6-6-4 | 6-4-6 | Fake UID stored |
+| 6-4-6 | 6-6-4 | Fake UID stored |
+| 6-4-6 | 6-4-6 | A restarts, no database write |
+
+A fake UID needs all three:
+
+1. Two nodes share the first 6 bytes of their UID.
+2. Both send a follow-up at almost the same moment, before each sees the other.
+3. One node sends a follow-up shorter than 6 bytes while more bytes remain. No known client does this.
+
+### Conclusion
+
+- With every known client (6-6-4), the fake UID case cannot happen.
+- If it did happen, no node gets a wrong node ID. One database slot is wasted.
+- The server cannot tell which node sent an anonymous fragment, so there is no clean server fix.
+  Forcing 6 byte follow-ups would break spec-legal clients.
+- No upstream issue or fix is needed now.
+
 ## Results with PR
 
 | A sizes | B sizes | A frags before stale B | Outcome | Server trace |
